@@ -19,10 +19,16 @@ struct CacheEntry {
 /// the least recently used item is removed.
 struct Cache {
     entries: Vec<Option<CacheEntry>>,
-    head: Option<usize>,
-    tail: Option<usize>,
+    // safe to expose these as Option<usize> because they are 
+    // indexes into the entries vector
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
     map: HashMap<String, usize>, // key -> index into entries
     pub last_refresh: Option<u64>,
+    // we need to track the actual length of the cache because 
+    // we are using a vector with reserved capacity, initialized with None values,
+    //  so the length of the vector is not the same as the number of entries in the cache.
+    actual_len: usize,
 }
 
 // extern struct cache_entry *alloc_entry(char *path, char *content_type, void *content, int content_length);
@@ -36,13 +42,21 @@ struct Cache {
 
 impl Cache {
     pub fn new(size: usize) -> Self {
+        let mut entries: Vec<Option<CacheEntry>> = Vec::with_capacity(size);
+        entries.resize_with(size, || None);
+
         Self {
-            entries: Vec::with_capacity(size),
+            entries,
             head: None,
             tail: None,
             map: HashMap::with_capacity(size),
             last_refresh: None,
+            actual_len: 0usize,
         }
+    }
+
+    pub fn get_actual_len(&self) -> usize {
+        self.actual_len
     }
 
     pub fn put(&mut self, key: String, ctnt_type: String, content: Vec<u8>, timestamp: u64) {
@@ -56,7 +70,7 @@ impl Cache {
             self.move_to_head(index);
         } else {
             // Add new entry
-            if self.entries.len() == self.entries.capacity() {
+            if self.actual_len == self.entries.capacity() {
                 // Remove least recently used item
                 self.remove_eldest();
             }
@@ -73,15 +87,21 @@ impl Cache {
             // this is naive (or assumes shifting on removal),  imagine [0, 1, _ , 3]
             // we have index (2) free but we are writing to index 3
             let new_index = self.find_free_index();
+            // ! reserved capacity is not the same as len, so we need to ensure we have a free slot
             self.entries[new_index] = Some(new_entry);
             self.map.insert(key, new_index);
             self.move_to_head(new_index);
+            self.actual_len += 1;
         }
     }
 
     fn find_free_index(&self) -> usize {
         for i in 0..self.entries.capacity() {
-            if self.entries.get(i).is_none() {
+            // ! this is wrong, we are checking a Some(None) value
+            // if self.entries.get(i).is_none() {
+            //     return i;
+            // }
+            if self.entries[i].is_none() {
                 return i;
             }
         }
@@ -111,7 +131,8 @@ impl Cache {
         }
         if let Some(n) = next {
             self.entries[n].as_mut().unwrap().prev = prev;
-        } else { // no next node so we prev must be the tail
+        } 
+        if self.tail.unwrap() == index {
             self.tail = prev;
         }
 
@@ -122,7 +143,7 @@ impl Cache {
 
     pub fn remove_eldest(&mut self) -> Option<CacheEntry> {
         if let Some(tail) = self.tail {
-            let ce: CacheEntry = self.entries[tail].as_ref().unwrap().clone(); 
+            let ce: CacheEntry = self.entries[tail].take().unwrap();
             self.map.remove(&ce.key);
             self.tail = ce.prev;
 
@@ -132,6 +153,7 @@ impl Cache {
             } else {
                 self.head = None;
             }
+            self.actual_len -= 1;
             Some(ce)
         } else {
             self.head = None; // feels weird here 
@@ -145,11 +167,23 @@ impl Cache {
         self.entries[index].as_ref()
     }
 
-    pub fn get_or_with_callback<F>(&mut self, f: F) -> Option<&CacheEntry>
+    pub fn compute_if_absent<F>(&mut self, key: &str, f: F) -> Option<&CacheEntry>
     where
         F: FnOnce() -> Result<CacheEntry, std::io::Error>,
     {
-        todo!()
+        if self.map.contains_key(key) {
+            return self.get(key);
+        } else {
+            let entry = f().ok()?;
+            if let Some(&index) = self.map.get(&entry.key) {
+                self.move_to_head(index);
+                return self.entries[index].as_ref();
+            } else {
+                self.put(entry.key.clone(), entry.ctnt_type.clone(), entry.content.clone(), entry.timestamp);
+                let index = *self.map.get(&entry.key).unwrap();
+                return self.entries[index].as_ref();
+            }
+        }
     }
 }
 
@@ -203,15 +237,25 @@ mod tests {
         assert_eq!(value.ctnt_type, "text/html");
         assert_eq!(value.content, b"new");
         assert_eq!(value.timestamp, 2);
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.get_actual_len(), 1);
     }
 
     #[test]
     fn inserting_over_capacity_evicts_least_recently_used_entry() {
         let mut cache = Cache::new(2);
         cache.put("old".into(), "text/plain".into(), vec![1], 1);
+        assert_eq!(cache.head, Some(0));
+        assert_eq!(cache.tail, Some(0));
+
         cache.put("new".into(), "text/plain".into(), vec![2], 2);
+        assert_eq!(cache.head, Some(1)); // next free index is 1
+        assert_eq!(cache.tail, Some(0));
+
         cache.put("latest".into(), "text/plain".into(), vec![3], 3);
+        // eviction of "old" should have happened, 
+        // and "new" should be the tail, "latest" should be the head
+        assert_eq!(cache.head, Some(0)); 
+        assert_eq!(cache.tail, Some(1));
 
         assert!(cache.get("old").is_none());
         assert_eq!(cache.get("new").expect("new should remain").content, vec![2]);
@@ -225,10 +269,19 @@ mod tests {
     fn callback_result_is_cached_and_callback_errors_are_not_cached() {
         let mut cache = Cache::new(2);
 
-        let loaded = cache.get_or_with_callback(|| Ok(entry("loaded", b"data", 7)));
+        let loaded = cache.compute_if_absent("callback", || {
+            Ok(CacheEntry {
+                key: "callback".into(),
+                ctnt_type: "text/plain".into(),
+                content: b"data".to_vec(),
+                timestamp: 123,
+                prev: None,
+                next: None,
+            })
+        });
         assert_eq!(loaded.expect("callback entry should be returned").content, b"data");
         assert!(cache
-            .get_or_with_callback(|| Err(std::io::Error::other("load failed")))
+            .compute_if_absent(key, f)
             .is_none());
         assert!(cache.get("missing").is_none());
     }
