@@ -8,7 +8,7 @@ impl BitSet {
     pub fn new(count: usize) -> Self {
         Self {
             // if count < 64, use at least 64 else closest multiple of 64
-            qwords: vec![0; (count + 63) / 64],
+            qwords: vec![0; count.div_ceil(64)],
         }
     }
 
