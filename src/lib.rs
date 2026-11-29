@@ -94,7 +94,7 @@ pub mod handler {
         respond(stream, "404 Not Found", "text/plain", b"not found")
     }
 
-    fn read_file_content(path: &str) -> Result<(Vec<u8>, &'static str), std::io::Error> {
+    fn read_file_content(path: &str) -> Result<(Vec<u8>, &'static str), anyhow::Error> {
         let mime_type = super::get_mime_type_for_file_extension(path);
         let mut file = fs::File::open(path)?;
         let mut content: Vec<u8> = vec![];

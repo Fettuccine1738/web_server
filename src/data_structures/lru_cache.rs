@@ -25,8 +25,8 @@ pub struct CacheEntry {
 /// The cache is bounded by a maximum size, and when the size is exceeded,
 /// the least recently used item is removed.
 pub struct Cache {
-    // NOTE: we could prevent the cache from growing by making this
-    // a Box<[Opt<CacheEntry>]>
+    // ?NOTE: we could prevent the cache from growing by making this
+    // ?a Box<[Opt<CacheEntry>]>
     entries: Vec<Option<CacheEntry>>,
     // safe to expose these as Option<usize> because they are
     // indexes into the entries vector
@@ -35,8 +35,8 @@ pub struct Cache {
     map: HashMap<String, usize>, // key -> index into entries
     pub last_refresh: Option<u128>,
     // we need to track the actual length of the cache because
-    // we are using a vector with reserved capacity, initialized with None values,
-    //  so the length of the vector is not the same as the number of entries in the cache.
+    // * we are using a vector with reserved capacity, initialized with None variants,
+    // * so the length of the vector is not the same as the number of entries in the cache.
     actual_len: usize,
 }
 
@@ -79,10 +79,6 @@ impl Cache {
         }
     }
 
-    // Source - https://stackoverflow.com/a/44378174
-    // Posted by Shepmaster, modified by community. See post 'Timeline' for change history
-    // Retrieved 2026-10-17, License - CC BY-SA 4.0
-
     pub fn put(&mut self, key: String, content_type: String, content: Vec<u8>) {
         // updates key if it already exists
         if let Some(&index) = self.map.get(&key) {
@@ -107,8 +103,7 @@ impl Cache {
                 next: None,
             };
 
-            // this is naive (or assumes shifting on removal),  imagine [0, 1, _ , 3]
-            // we have index (2) free but we are writing to index 3
+            // * We need to use the empty `gaps` instead of naively appending to the end of the vector.
             let new_index = self.find_free_index();
             // ! reserved capacity is not the same as len, so we need to ensure we have a free slot
             self.entries[new_index] = Some(new_entry);
@@ -122,10 +117,8 @@ impl Cache {
     /// len which is an invalid index
     fn find_free_index(&self) -> usize {
         for i in 0..self.entries.capacity() {
-            // ! this is wrong, we are checking a Some(None) value
-            // if self.entries.get(i).is_none() {
-            //     return i;
-            // }
+            // * NOTE: Direct access because every value is wrapped in an
+            // * Option Variant
             if self.entries[i].is_none() {
                 return i;
             }
@@ -193,7 +186,7 @@ impl Cache {
 
     pub fn compute_if_absent<F>(&mut self, key: &str, f: F) -> Option<&CacheEntry>
     where
-        F: FnOnce() -> Result<CacheEntry, std::io::Error>,
+        F: FnOnce() -> Result<CacheEntry, anyhow::Error>,
     {
         if self.map.contains_key(key) {
             self.get(key)
@@ -417,8 +410,9 @@ mod tests {
             "callback should not run when the key is already cached"
         );
 
-        let failed =
-            cache.compute_if_absent("missing", || Err(std::io::Error::other("load failed")));
+        let failed = cache.compute_if_absent("missing", || {
+            Err(std::io::Error::other("load failed").into())
+        });
 
         assert!(failed.is_none());
         assert!(cache.get("missing").is_none());
