@@ -71,27 +71,21 @@ pub mod node {
             segment.starts_with("/:") || segment.chars().next() == Some(':')
         }
 
-        fn create_node_kind(edge: &str) -> Kind {
-            let call_idx = edge.find("*");
-            // this is to prevent splitting a catch all path with
-            // important `/` path sep e.g foo/*filepath/file.html
-            if call_idx.is_some() {
-                return Kind::CatchAll;
-            }
-
-            let segments: Vec<&str> = edge.split("/").collect();
-            match segments.last() {
-                Some(segment) => {
-                    if Self::is_named(segment) {
-                        return Kind::Named;
-                    } else if segment.starts_with("*") {
-                        // * We reject catch all routes with characters following the `*`
-                        eprintln!("found a catachall");
-                        return Kind::CatchAll;
-                    }
-                    Kind::Static
+        fn attach(mut parent: Node, child: Option<Node>) -> Node {
+            if let Some(c) = child {
+                match c.kind {
+                    Kind::Named | Kind::CatchAll => parent.named_or_catch_all = Some(Box::new(c)),
+                    _ => parent.children.push(c),
                 }
-                None => Kind::Static,
+            }
+            parent
+        }
+
+        fn create_node_kind(seg: &str) -> Kind {
+            match seg.as_bytes().first() {
+                Some(b':') => Kind::Named,
+                Some(b'*') => Kind::CatchAll,
+                _ => Kind::Static,
             }
         }
 
@@ -109,24 +103,6 @@ pub mod node {
                 return Ok(());
             }
 
-            // if route is named
-            // if Self::is_named(route) {
-            //     let sep_idx = match route.find("/") {
-            //         Some(idx) => idx,
-            //         None => route.len(),
-            //     };
-
-            //     let (val, suffix) = route.split_at(sep_idx);
-
-            //     if !suffix.is_empty() {
-            //         self.insert_helper(suffix, handler)?;
-            //     }
-            // }
-
-            // else if it's a catch all
-
-            // else static node.
-
             let first = route.chars().next();
             match self
                 .children
@@ -134,7 +110,7 @@ pub mod node {
                 .position(|c| c.edge.chars().next() == first)
             {
                 // ? CASE V: No child shares a first char: new leaf.
-                None => self.children.push(Node::leaf(route, handler)),
+                None => self.children.push(Node::leaf(route, handler)?),
 
                 Some(i) => {
                     let child = &mut self.children[i];
@@ -156,32 +132,6 @@ pub mod node {
             Ok(())
         }
 
-        fn insert_helper(&mut self, route: &str, handler: HandlerFn) -> Result<(), InsertionError> {
-            let first = route.chars().next();
-            match self
-                .children
-                .iter()
-                .position(|c| c.edge.chars().next() == first)
-            {
-                // ? CASE V: No child shares a first char: new leaf.
-                None => self.children.push(Node::leaf(route, handler)),
-
-                Some(i) => {
-                    let child = &mut self.children[i];
-                    let common = Self::common_prefix_len(&child.edge, route);
-
-                    // Route diverges inside the child's edge: split it first.
-                    // III: childs has an handler: team,(test) -> split it into team and handler
-                    // Diverge in the middle.
-                    if common < child.edge.len() {
-                        child.split(common);
-                    }
-                    child.insert_below(&route[common..], handler)?;
-                }
-            }
-            Ok(())
-        }
-
         /// te[am] split at 2 -> te[ [am] ]. The routes through this node are unchanged,
         /// so its priority stays the same.
         fn split(&mut self, at: usize) {
@@ -197,109 +147,148 @@ pub mod node {
             self.children.push(lower);
         }
 
-        fn leaf(edge: &str, handler: HandlerFn) -> Node {
-            // we want to separate  segements to allow chaining nodes with their respective kinds
-            // ? Example: In a fresh trie, `users/:userId/orders` would be registered as a Static Node
-            // ? when we really want a `users(static)`, `/(static)`, `:userId` (named), `orders` (static)
-            let mut child: Option<Node> = None;
-            let mut label = edge;
-            let mut handle: Option<HandlerFn> = Some(handler);
+        fn tokenize(route: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            let mut rest = route;
+            while !rest.is_empty() {
+                let end = if rest.starts_with('/') {
+                    1
+                } else {
+                    rest.find('/').unwrap_or(rest.len())
+                };
+                out.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            out
+        }
 
-            loop {
-                // extract the `/` segment into a static node
-                if label.ends_with("/") {
-                    label = label.trim_suffix("/");
-                    let mut static_node = Node {
-                        edge: "/".to_string(),
-                        priority: 1,
-                        kind: Kind::Static,
-                        children: vec![],
-                        named_or_catch_all: None,
-                        handler: handle.take(),
-                    };
+        // fn leaf(edge: &str, handler: HandlerFn) -> Node {
+        //     // we want to separate  segements to allow chaining nodes with their respective kinds
+        //     // ? Example: In a fresh trie, `users/:userId/orders` would be registered as a Static Node
+        //     // ? when we really want a `users(static)`, `/(static)`, `:userId` (named), `orders` (static)
+        //     let mut child: Option<Node> = None;
+        //     let mut label = edge;
+        //     let mut handle: Option<HandlerFn> = Some(handler);
 
-                    match child.take() {
-                        Some(node) => {
-                            if node.kind == Kind::CatchAll || node.kind == Kind::Named {
-                                static_node.named_or_catch_all = Some(Box::new(node));
-                            } else {
-                                static_node.children.push(node);
-                            }
-                        }
-                        None => (),
-                    }
-                    child = Some(static_node);
-                    continue;
-                }
-                // iterate from the end, because each segment is the parent of the following segments
-                match label.find("*") {
-                    // catch all index, is matched first
-                    Some(call_idx) => {
-                        let (prefix, suffix) = label.split_at(call_idx);
-                        label = prefix;
-                        let mut catch_all_node = Node {
-                            edge: suffix.to_string(),
-                            // * Priority is the number of handlers reachable through this node, we know
-                            // * this is 1, because the single handler in the function is what we are working with
-                            priority: 1,
-                            kind: Kind::CatchAll,
-                            children: vec![],
-                            named_or_catch_all: None,
-                            handler: handle.take(),
-                        };
+        //     loop {
+        //         if label.is_empty() {
+        //             break;
+        //         }
 
-                        let old_child = child.take();
-                        match old_child {
-                            Some(node) => {
-                                if node.kind == Kind::CatchAll || node.kind == Kind::Named {
-                                    catch_all_node.named_or_catch_all = Some(Box::new(node));
-                                } else {
-                                    catch_all_node.children.push(node);
-                                }
-                            }
-                            None => (),
-                        }
-                        child = Some(catch_all_node);
-                    }
-                    None => {
-                        // find the right most / and split it into
-                        let slash_idx = label.rfind("/");
-                        match slash_idx {
-                            Some(i) => {
-                                // * we split at i + 1, because we do not want the edge to this node to take the `/`
-                                // * `/` is dealt with as a static Node.
-                                let (prefix, suffix) = label.split_at(i + 1);
-                                label = prefix;
-                                let mut new_child = Node {
-                                    edge: suffix.to_string(),
-                                    priority: 1,
-                                    kind: Self::create_node_kind(suffix),
-                                    children: vec![],
-                                    named_or_catch_all: None,
-                                    handler: handle.take(),
-                                };
+        //         // extract the `/` segment into a static node
+        //         if label.ends_with("/") {
+        //             label = label.trim_suffix("/");
+        //             let mut static_node = Node {
+        //                 edge: "/".to_string(),
+        //                 priority: 1,
+        //                 kind: Kind::Static,
+        //                 children: vec![],
+        //                 named_or_catch_all: None,
+        //                 handler: handle.take(),
+        //             };
 
-                                match child.take() {
-                                    Some(node) => {
-                                        if node.kind == Kind::CatchAll || node.kind == Kind::Named {
-                                            new_child.named_or_catch_all = Some(Box::new(node));
-                                        } else {
-                                            new_child.children.push(node);
-                                        }
-                                    }
-                                    None => (),
-                                }
-                                child = Some(new_child);
-                            }
-                            // we have extracted every possible segment
-                            None => break,
-                        }
-                    }
+        //             match child.take() {
+        //                 Some(node) => {
+        //                     if node.kind == Kind::CatchAll || node.kind == Kind::Named {
+        //                         static_node.named_or_catch_all = Some(Box::new(node));
+        //                     } else {
+        //                         static_node.children.push(node);
+        //                     }
+        //                 }
+        //                 None => (),
+        //             }
+        //             child = Some(static_node);
+        //             continue;
+        //         }
+        //         // iterate from the end, because each segment is the parent of the following segments
+        //         match label.find("*") {
+        //             // catch all index, is matched first
+        //             Some(call_idx) => {
+        //                 let (prefix, suffix) = label.split_at(call_idx);
+        //                 label = prefix;
+        //                 let catch_all_node = Node {
+        //                     edge: suffix.to_string(),
+        //                     // * Priority is the number of handlers reachable through this node, we know
+        //                     // * this is 1, because the single handler in the function is what we are working with
+        //                     priority: 1,
+        //                     kind: Kind::CatchAll,
+        //                     children: vec![],
+        //                     named_or_catch_all: None,
+        //                     handler: handle.take(),
+        //                 };
+
+        //                 child = Some(Self::attach(catch_all_node, child));
+        //             }
+        //             None => {
+        //                 // find the right most / and split it into
+        //                 let slash_idx = label.rfind("/");
+        //                 match slash_idx {
+        //                     Some(i) => {
+        //                         // * we split at i + 1, because we do not want the edge to this node to take the `/`
+        //                         // * `/` is dealt with as a static Node.
+        //                         let (prefix, suffix) = label.split_at(i + 1);
+        //                         label = prefix;
+        //                         let new_child = Node {
+        //                             edge: suffix.to_string(),
+        //                             priority: 1,
+        //                             kind: Self::create_node_kind(suffix),
+        //                             children: vec![],
+        //                             named_or_catch_all: None,
+        //                             handler: handle.take(),
+        //                         };
+
+        //                         child = Some(Self::attach(new_child, child));
+        //                     }
+        //                     // we have extracted every possible segment
+        //                     None => {
+        //                         if !label.is_empty() {
+        //                             let new_child = Node {
+        //                                 edge: label.to_string(),
+        //                                 priority: 1,
+        //                                 kind: Self::create_node_kind(label),
+        //                                 children: vec![],
+        //                                 named_or_catch_all: None,
+        //                                 handler: handle.take(),
+        //                             };
+
+        //                             child = Some(Self::attach(new_child, child));
+        //                         }
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //     }
+
+        //     // child must exist, so we are correct to unwrap / panic if child is not found
+        //     child.unwrap()
+        // }
+
+        fn leaf(route: &str, handler: HandlerFn) -> Result<Node, InsertionError> {
+            let toks = Self::tokenize(route);
+            // a catch-all must be the last token
+            if let Some(pos) = toks.iter().position(|t| t.starts_with('*')) {
+                if pos != toks.len() - 1 {
+                    return Err(InsertionError);
                 }
             }
+            // a `*` anywhere other than the start of a segment is not a catch-all
+            if toks.iter().any(|t| !t.starts_with('*') && t.contains('*')) {
+                return Err(InsertionError);
+            }
 
-            // child must exist, so we are correct to unwrap / panic if child is not found
-            child.unwrap()
+            let mut handler = Some(handler);
+            let mut child: Option<Node> = None;
+            for tok in toks.into_iter().rev() {
+                let node = Node {
+                    edge: tok.to_owned(),
+                    priority: 1,
+                    kind: Self::create_node_kind(tok),
+                    handler: handler.take(), // only the deepest node gets it
+                    ..Default::default()
+                };
+                child = Some(Self::attach(node, child));
+            }
+            child.ok_or(InsertionError)
         }
 
         pub fn insert(
@@ -589,7 +578,7 @@ pub mod node {
 
             assert!(node.insert("/users", handler_two).is_err());
             let expected: HandlerFn = handler_one;
-            println!("{}", node.debug_tree());
+            // println!("{}", node.debug_tree());
             assert!(
                 node.children[0].children[0]
                     .handler
