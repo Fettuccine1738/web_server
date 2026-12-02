@@ -30,9 +30,10 @@ pub mod node {
     }
 
     struct Node {
-        // edge gives us the necessary byte sequence to get to a node
+        // edge gives us the necessary char sequence to get to a node
         // when searching the children, we have to check if the edge matches
         // the current uri path.
+        // Root Node is always empty:: 
         edge: String,
         priority: u32,
         kind: Kind,
