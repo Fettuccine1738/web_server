@@ -219,7 +219,16 @@ impl Cache {
     }
 }
 
-/// Iterator that traverserses in order of Most Recently Used to Least Recently Used (head to tail)
+impl IntoIterator for Cache {
+    type IntoIter = IntoIterCache;
+    type Item = CacheEntry;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_iter()
+    }
+}
+
+/// Iterator that travererses in order of Most Recently Used to Least Recently Used (head to tail)
 pub struct IntoIterCache(Cache);
 
 impl Iterator for IntoIterCache {
@@ -232,7 +241,7 @@ impl Iterator for IntoIterCache {
             // Head and tail retain stale indices, but the next call to next() will return None and the iterator will end gracefully.
             let ce = self.0.entries[head].take();
             if let Some(old_head) = ce.as_ref() {
-                self.0.head = (*old_head).next;
+                self.0.head = old_head.next;
 
                 if let Some(new_head) = self.0.head {
                     self.0.entries[new_head]

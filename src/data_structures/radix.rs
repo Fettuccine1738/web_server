@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::data_structures::lru_cache::Cache;
 use std::net::TcpStream;
 
@@ -14,38 +15,41 @@ pub struct Request<'uri> {
 type HandlerFn = fn(&mut Cache, &mut TcpStream, &Params) -> std::io::Result<()>;
 
 pub mod node {
-    use std::fmt::Display;
-
     use crate::data_structures::radix::HandlerFn;
 
     #[derive(Debug)]
     pub struct InsertionError;
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq, Default)]
     pub enum Kind {
         Root,
         Named,
+        #[default]
         CatchAll,
         Static,
     }
 
+    #[derive(Default)]
     struct Node {
         // edge gives us the necessary char sequence to get to a node
         // when searching the children, we have to check if the edge matches
         // the current uri path.
-        // Root Node is always empty:: 
+        // Root Node is always empty::
         edge: String,
         priority: u32,
         kind: Kind,
         children: Vec<Node>,
+        // Nodes are allowed one catch all or named child
+        // TODO: allow a named node to replace catch all but reject otherwise
+        named_or_catch_all: Option<Box<Node>>,
         handler: Option<HandlerFn>,
     }
 
-    impl Display for Node {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            todo!()
-        }
-    }
+    // impl std::fmt::Debug for Node  {
+    //     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    //         println!(self.debug_tree())
+    //     }
+    // }
 
     impl Node {
         pub fn new() -> Self {
@@ -54,6 +58,7 @@ pub mod node {
                 priority: 0,
                 kind: Kind::Root,
                 children: Vec::new(),
+                named_or_catch_all: None,
                 handler: None,
             }
         }
@@ -62,140 +67,250 @@ pub mod node {
             self.children.is_empty()
         }
 
+        fn is_named(segment: &str) -> bool {
+            segment.starts_with("/:") || segment.chars().next() == Some(':')
+        }
+
+        fn create_node_kind(edge: &str) -> Kind {
+            let call_idx = edge.find("*");
+            // this is to prevent splitting a catch all path with
+            // important `/` path sep e.g foo/*filepath/file.html
+            if call_idx.is_some() {
+                return Kind::CatchAll;
+            }
+
+            let segments: Vec<&str> = edge.split("/").collect();
+            match segments.last() {
+                Some(segment) => {
+                    if Self::is_named(segment) {
+                        return Kind::Named;
+                    } else if segment.starts_with("*") {
+                        // * We reject catch all routes with characters following the `*`
+                        eprintln!("found a catachall");
+                        return Kind::CatchAll;
+                    }
+                    Kind::Static
+                }
+                None => Kind::Static,
+            }
+        }
+
+        /// `route` is the part of the path that remains *after* this node's edge.
+        fn insert_below(&mut self, route: &str, handler: HandlerFn) -> Result<(), InsertionError> {
+            // The route ends exactly at this node.
+            if route.is_empty() {
+                if self.handler.is_some() {
+                    return Err(InsertionError); // duplicate
+                }
+                // ? CASE: Route  is a prefix of the node (already splitted, with handlers taken out)
+                // ? Updates prefix with its handler
+                self.handler = Some(handler);
+                self.priority += 1;
+                return Ok(());
+            }
+
+            // if route is named
+            // if Self::is_named(route) {
+            //     let sep_idx = match route.find("/") {
+            //         Some(idx) => idx,
+            //         None => route.len(),
+            //     };
+
+            //     let (val, suffix) = route.split_at(sep_idx);
+
+            //     if !suffix.is_empty() {
+            //         self.insert_helper(suffix, handler)?;
+            //     }
+            // }
+
+            // else if it's a catch all
+
+            // else static node.
+
+            let first = route.chars().next();
+            match self
+                .children
+                .iter()
+                .position(|c| c.edge.chars().next() == first)
+            {
+                // ? CASE V: No child shares a first char: new leaf.
+                None => self.children.push(Node::leaf(route, handler)),
+
+                Some(i) => {
+                    let child = &mut self.children[i];
+                    let common = Self::common_prefix_len(&child.edge, route);
+
+                    // Route diverges inside the child's edge: split it first.
+                    // III: childs has an handler: team,(test) -> split it into team and handler
+                    // Diverge in the middle.
+                    if common < child.edge.len() {
+                        child.split(common);
+                    }
+                    // common == edge.len() or prefixes have been split and extracted
+                    child.insert_below(&route[common..], handler)?;
+                }
+            }
+
+            // Only reached on success, so a rejected duplicate never touches priorities.
+            self.priority += 1;
+            Ok(())
+        }
+
+        fn insert_helper(&mut self, route: &str, handler: HandlerFn) -> Result<(), InsertionError> {
+            let first = route.chars().next();
+            match self
+                .children
+                .iter()
+                .position(|c| c.edge.chars().next() == first)
+            {
+                // ? CASE V: No child shares a first char: new leaf.
+                None => self.children.push(Node::leaf(route, handler)),
+
+                Some(i) => {
+                    let child = &mut self.children[i];
+                    let common = Self::common_prefix_len(&child.edge, route);
+
+                    // Route diverges inside the child's edge: split it first.
+                    // III: childs has an handler: team,(test) -> split it into team and handler
+                    // Diverge in the middle.
+                    if common < child.edge.len() {
+                        child.split(common);
+                    }
+                    child.insert_below(&route[common..], handler)?;
+                }
+            }
+            Ok(())
+        }
+
+        /// te[am] split at 2 -> te[ [am] ]. The routes through this node are unchanged,
+        /// so its priority stays the same.
+        fn split(&mut self, at: usize) {
+            let lower = Node {
+                edge: self.edge.split_off(at),
+                priority: self.priority,
+                kind: std::mem::replace(&mut self.kind, Kind::Static),
+                children: std::mem::take(&mut self.children),
+                named_or_catch_all: self.named_or_catch_all.take(),
+                handler: self.handler.take(),
+            };
+
+            self.children.push(lower);
+        }
+
+        fn leaf(edge: &str, handler: HandlerFn) -> Node {
+            // we want to separate  segements to allow chaining nodes with their respective kinds
+            // ? Example: In a fresh trie, `users/:userId/orders` would be registered as a Static Node
+            // ? when we really want a `users(static)`, `/(static)`, `:userId` (named), `orders` (static)
+            let mut child: Option<Node> = None;
+            let mut label = edge;
+            let mut handle: Option<HandlerFn> = Some(handler);
+
+            loop {
+                // extract the `/` segment into a static node
+                if label.ends_with("/") {
+                    label = label.trim_suffix("/");
+                    let mut static_node = Node {
+                        edge: "/".to_string(),
+                        priority: 1,
+                        kind: Kind::Static,
+                        children: vec![],
+                        named_or_catch_all: None,
+                        handler: handle.take(),
+                    };
+
+                    match child.take() {
+                        Some(node) => {
+                            if node.kind == Kind::CatchAll || node.kind == Kind::Named {
+                                static_node.named_or_catch_all = Some(Box::new(node));
+                            } else {
+                                static_node.children.push(node);
+                            }
+                        }
+                        None => (),
+                    }
+                    child = Some(static_node);
+                    continue;
+                }
+                // iterate from the end, because each segment is the parent of the following segments
+                match label.find("*") {
+                    // catch all index, is matched first
+                    Some(call_idx) => {
+                        let (prefix, suffix) = label.split_at(call_idx);
+                        label = prefix;
+                        let mut catch_all_node = Node {
+                            edge: suffix.to_string(),
+                            // * Priority is the number of handlers reachable through this node, we know
+                            // * this is 1, because the single handler in the function is what we are working with
+                            priority: 1,
+                            kind: Kind::CatchAll,
+                            children: vec![],
+                            named_or_catch_all: None,
+                            handler: handle.take(),
+                        };
+
+                        let old_child = child.take();
+                        match old_child {
+                            Some(node) => {
+                                if node.kind == Kind::CatchAll || node.kind == Kind::Named {
+                                    catch_all_node.named_or_catch_all = Some(Box::new(node));
+                                } else {
+                                    catch_all_node.children.push(node);
+                                }
+                            }
+                            None => (),
+                        }
+                        child = Some(catch_all_node);
+                    }
+                    None => {
+                        // find the right most / and split it into
+                        let slash_idx = label.rfind("/");
+                        match slash_idx {
+                            Some(i) => {
+                                // * we split at i + 1, because we do not want the edge to this node to take the `/`
+                                // * `/` is dealt with as a static Node.
+                                let (prefix, suffix) = label.split_at(i + 1);
+                                label = prefix;
+                                let mut new_child = Node {
+                                    edge: suffix.to_string(),
+                                    priority: 1,
+                                    kind: Self::create_node_kind(suffix),
+                                    children: vec![],
+                                    named_or_catch_all: None,
+                                    handler: handle.take(),
+                                };
+
+                                match child.take() {
+                                    Some(node) => {
+                                        if node.kind == Kind::CatchAll || node.kind == Kind::Named {
+                                            new_child.named_or_catch_all = Some(Box::new(node));
+                                        } else {
+                                            new_child.children.push(node);
+                                        }
+                                    }
+                                    None => (),
+                                }
+                                child = Some(new_child);
+                            }
+                            // we have extracted every possible segment
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            // child must exist, so we are correct to unwrap / panic if child is not found
+            child.unwrap()
+        }
+
         pub fn insert(
             &mut self,
             route: &'static str,
             handler: HandlerFn,
         ) -> Result<(), InsertionError> {
-            self.insert_recurse(route, handler)
-        }
-
-        /// `route` is expected to be Ascii, because we index using chars 
-        /// and not bytes. See Rusts Chars vs Bytes.
-        fn insert_recurse(
-            &mut self,
-            route: &str,
-            handler: HandlerFn,
-        ) -> Result<(), InsertionError> {
             if route.is_empty() {
-                // reject empty routes with handlers
-                if self.handler.is_some() {
-                    return Err(InsertionError);
-                }
-                self.handler = Some(handler);
-                return Ok(());
+                return Err(InsertionError);
             }
-
-            self.priority += 1;
-
-            // ?  I: Insertion at root, when children is empty or no matches exist
-            if self.edge.is_empty() {
-                if let Some(child) = self
-                    .children
-                    .iter_mut()
-                    // really annoying to get first char in rust
-                    .find(|child| child.edge.chars().next() == route.chars().next())
-                {
-                    return child.insert_recurse(route, handler);
-                }
-
-                self.children.push(Node {
-                    edge: route.to_owned(),
-                    priority: 1,
-                    kind: Kind::Static,
-                    children: Vec::new(),
-                    handler: Some(handler),
-                });
-                return Ok(());
-            }
-
-            let common_len = self
-                .edge
-                .chars()
-                .zip(route.chars())
-                .take_while(|(left, right)| left == right)
-                .count();
-
-            let suffix = &route[common_len..];
-
-            // ?  II: edge of current node is a prefix of the input BUGBUG.
-            // advance to children, if current word is a prefix of route
-            if common_len == self.edge.len() {
-                if common_len == route.len() {
-                    self.priority -= 1; // ! This is unlikely to be correct, allowable for now
-                    // reject duplicates, this is fine because routes are registered once at compile time
-                    return Err(InsertionError);
-                }
-
-                if let Some(child) = self
-                    .children
-                    .iter_mut()
-                    .find(|child| child.edge.chars().next() == suffix.chars().next())
-                {
-                    return child.insert_recurse(suffix, handler);
-                }
-
-                // * if no matching child is found, add to children
-                self.children.push(Node {
-                    edge: suffix.to_owned(),
-                    priority: 1,
-                    kind: Kind::Static,
-                    children: Vec::new(),
-                    handler: Some(handler),
-                });
-
-                return Ok(());
-            }
-
-            // ! We are extracting this node before determining if we actually
-            // ! need to.
-            let old_child = Node {
-                edge: self.edge[common_len..].to_owned(),
-                priority: self.priority - 1,
-                kind: std::mem::replace(&mut self.kind, Kind::Static),
-                children: std::mem::take(&mut self.children), // empties out current node's children
-                handler: self.handler.take(),
-            };
-
-            // ? III: outgoing edge already exists and needs to be splitted into two
-            // ? e.g [team] (test) -> te[am, st]
-            if common_len < self.edge.len() && common_len < route.len() {
-                self.edge.truncate(common_len);
-                self.children = vec![old_child];
-
-                // push the route's suffix
-                self.children.push(Node {
-                    edge: suffix.to_owned(),
-                    priority: 1,
-                    kind: Kind::Static,
-                    children: Vec::new(),
-                    handler: Some(handler),
-                });
-
-                return Ok(());
-            }
-
-            // ? IV: toa[st[er], d]
-            // * this case, route becomes a parent of this node
-            if common_len == route.len() {
-                self.edge.truncate(common_len);
-                // handler is stored compared to CASE III; where we just extract the common prefix to a parent node
-                // and the suffixes and their handlers to the children
-                self.handler = Some(handler);
-                self.children = vec![old_child];
-                return Ok(());
-            }
-
-            // ? V: Simple extension of the node
-            self.children.push(Node {
-                edge: suffix.to_owned(),
-                priority: 1,
-                kind: Kind::Static,
-                children: Vec::new(),
-                handler: Some(handler),
-            });
-
-            Ok(())
+            self.insert_below(route, handler)
         }
 
         pub fn common_prefix_len(s1: &str, s2: &str) -> usize {
@@ -225,7 +340,10 @@ pub mod node {
             } else {
                 format!("{:?}", self.edge)
             };
-            let handler = if self.handler.is_some() { " ƒ" } else { "" };
+            let handler: String = match self.handler {
+                Some(f) => format!("{:p}", f as *const ()),
+                None => "".to_string(),
+            };
 
             out.push_str(&format!(
                 "{prefix}{connector}{label}  [{:?}, p={}{handler}]\n",
@@ -238,8 +356,18 @@ pub mod node {
                 format!("{prefix}{}", if is_last { "    " } else { "│   " })
             };
 
+            let has_special = self.named_or_catch_all.is_some();
+
+            // Static children first
             for (i, child) in self.children.iter().enumerate() {
-                child.write_tree(out, &child_prefix, i + 1 == self.children.len(), false);
+                let last = !has_special && i + 1 == self.children.len();
+                child.write_tree(out, &child_prefix, last, false);
+            }
+
+            // The named/catch-all child is always printed last, mirroring lookup order
+            // (static first, then named/catch-all)
+            if let Some(special) = &self.named_or_catch_all {
+                special.write_tree(out, &child_prefix, true, false);
             }
         }
 
@@ -363,9 +491,22 @@ pub mod node {
             node.insert("/toast", handler_one).unwrap();
             dbg!(&node.children[0].edge);
 
+            node.insert("/", handler_two).unwrap();
+
             let shared = &node.children[0];
-            assert_eq!(shared.edge, "/t");
-            assert_eq!(shared.children.len(), 2);
+            println!("{}", node.debug_tree());
+
+            let expected: HandlerFn = handler_two;
+            assert!(
+                shared
+                    .handler
+                    .is_some_and(|handler| std::ptr::fn_addr_eq(handler, expected))
+            );
+            assert_eq!(shared.edge, "/");
+            assert_eq!(shared.children.len(), 1);
+
+            // root.`/`.`t`
+            let shared = &node.children[0].children[0];
 
             let sh_1 = &shared.children[0];
             let sh_2 = &shared.children[1];
@@ -385,6 +526,9 @@ pub mod node {
 
             assert_eq!(gc.edge, "st");
             assert_eq!(gc2.edge, "am");
+
+            node.insert("dock", handler_two).unwrap();
+            node.insert("docker", handler_one).unwrap();
 
             println!("{}", node.debug_tree());
         }
@@ -412,6 +556,13 @@ pub mod node {
             assert_eq!(gc.children.len(), 1);
             assert_eq!(gc.children[0].edge, "er");
 
+            let expected: HandlerFn = handler_one;
+            assert!(
+                gc.children[0]
+                    .handler
+                    .is_some_and(|handler| std::ptr::fn_addr_eq(handler, expected))
+            );
+
             println!("{}", node.debug_tree());
         }
 
@@ -432,15 +583,30 @@ pub mod node {
         #[test]
         fn rejects_duplicate_routes_without_replacing_the_handler() {
             let mut node = Node::new();
+            node.insert("/users/:userId/orders/:orderId", handler_one)
+                .unwrap();
             node.insert("/users", handler_one).unwrap();
 
             assert!(node.insert("/users", handler_two).is_err());
             let expected: HandlerFn = handler_one;
+            println!("{}", node.debug_tree());
             assert!(
-                node.children[0]
+                node.children[0].children[0]
                     .handler
                     .is_some_and(|handler| std::ptr::fn_addr_eq(handler, expected))
             );
+
+            node.insert("/foo/:userId", handler_two).unwrap();
+            node.insert("/foo/:userId/orders", handler_two).unwrap();
+            node.insert("/users/:userId/orders", handler_one).unwrap();
+            node.insert("/foo/bar", handler_two).unwrap();
+            node.insert("/users/new", handler_two).unwrap();
+            node.insert("/users/:userId/orders/:orderId", handler_one)
+                .unwrap();
+            node.insert("/users/:userId/settings", handler_one).unwrap();
+            node.insert("/assets/*filepath", handler_one).unwrap();
+
+            println!("{}", node.debug_tree());
         }
 
         #[test]

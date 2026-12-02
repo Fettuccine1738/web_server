@@ -55,7 +55,7 @@ pub mod handler {
         }
     }
 
-    pub fn get_random_under_20(_cache: &mut Cache, stream: &mut TcpStream) -> std::io::Result<()> {
+    pub fn get_random_under_20(_cache: &mut Cache, _stream: &mut TcpStream) -> std::io::Result<()> {
         todo!()
     }
 
