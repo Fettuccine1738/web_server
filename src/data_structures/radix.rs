@@ -147,6 +147,8 @@ pub mod node {
                 return Ok(());
             }
 
+            // ! We are extracting this node before determining if we actually
+            // ! need to.
             let old_child = Node {
                 edge: self.edge[common_len..].to_owned(),
                 priority: self.priority - 1,
@@ -178,9 +180,8 @@ pub mod node {
             if common_len == route.len() {
                 self.edge.truncate(common_len);
                 // handler is stored compared to CASE III; where we just extract the common prefix to a parent node
-                // and the suffixes to the children
+                // and the suffixes and their handlers to the children
                 self.handler = Some(handler);
-                // old_child.edge = route.to_owned();
                 self.children = vec![old_child];
                 return Ok(());
             }
