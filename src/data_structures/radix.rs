@@ -45,12 +45,6 @@ pub mod node {
         handler: Option<HandlerFn>,
     }
 
-    // impl std::fmt::Debug for Node  {
-    //     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    //         println!(self.debug_tree())
-    //     }
-    // }
-
     impl Node {
         pub fn new() -> Self {
             Self {
@@ -442,8 +436,8 @@ pub mod node {
             node.insert("/users", handler_one).unwrap();
 
             assert_eq!(node.children.len(), 1);
-            assert_eq!(node.children[0].edge, "/users");
-            assert!(node.children[0].handler.is_some());
+            assert_eq!(node.children[0].children[0].edge, "users");
+            assert!(node.children[0].children[0].handler.is_some());
             assert_eq!(node.priority, 1);
         }
 
@@ -454,11 +448,11 @@ pub mod node {
 
             node.insert("/users", handler_two).unwrap();
 
-            let users = &node.children[0];
-            assert_eq!(users.edge, "/users");
+            let users = &node.children[0].children[0];
+            assert_eq!(users.edge, "users");
             assert!(users.handler.is_some());
-            assert_eq!(users.children[0].edge, "/profile");
-            assert!(users.children[0].handler.is_some());
+            assert_eq!(users.children[0].children[0].edge, "profile");
+            assert!(users.children[0].children[0].handler.is_some());
         }
 
         #[test]
@@ -533,8 +527,8 @@ pub mod node {
             node.insert("/toaster", handler_one).unwrap();
             dbg!(&node.children[0].edge);
 
-            let shared = &node.children[0];
-            assert_eq!(shared.edge, "/toa");
+            let shared = &node.children[0].children[0];
+            assert_eq!(shared.edge, "toa");
             // children are toa[d, st[er]]
             assert_eq!(shared.children.len(), 2);
             assert_eq!(shared.children[0].edge, "d");
