@@ -15,6 +15,7 @@ pub struct Params<'edge, 'uri> {
     pairs: Vec<(&'edge str, &'uri str)>,
 }
 
+
 // why would Request need params here ??, it would not be available until later
 pub struct Request<'edge, 'uri> {
     method: &'uri str,
@@ -136,50 +137,29 @@ pub mod node {
                             )?;
                             cur_node = named_or_all.as_ref();
                         } else {
-                            if !checkpoint.is_empty() {
-                                // return to the last checkpoints, where we diverged
-                                let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
-                                cur_node = state.0;
-                                route = state.1;
+                            // 2 states could be in, we checkpointed and need to extract the params from this node
+                            // not its static children or special nodes
+                            // we only checkpoint at special nodes, so unnecessary to check for static nodes.
+                            if cur_node.kind == Kind::Named || cur_node.kind == Kind::CatchAll {
+                                // extract params, and advance route, so we can check its children
+                                Self::lookup_helper(
+                                    &cur_node, // look at yourself
+                                    &mut route, // route updated inside this helper
+                                    &mut path_params, // consume params,
+                                )?;
                             } else {
-                                return Err(LookupError);
+                                // return to checkpoint, the static and special paths have hit a wall.
+                                if !checkpoint.is_empty() {
+                                    // return to the last checkpoints, where we diverged
+                                    let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
+                                    cur_node = state.0;
+                                    route = state.1;
+                                } else {
+                                    return Err(LookupError);
+                                }
                             }
                         }
                     }
-                    // None => match cur_node.named_or_catch_all {
-                    //     Some(ref catch_or_named) => {
-                    //         match (*catch_or_named).kind {
-                    //             Kind::Named => {
-                    //                 // if it is a named node, strip to next `/` or consume all
-                    //                 let limit = route.find('/').unwrap_or(route.len());
-                    //                 let value = &route[..limit];
-                    //                 route = &route[limit..];
-                    //                 // TODO: Params.push (name and value)
-                    //                 path_params.push((&catch_or_named.edge, value));
-                    //             }
-                    //             Kind::CatchAll => {
-                    //                 // ? take everything, this is safe because we reject any segments
-                    //                 // ? after the `*` in the insertion
-                    //                 let value = route; // take all and leave with lenght 0
-                    //                 path_params.push((&catch_or_named.edge, value));
-                    //                 route = "";
-                    //             }
-                    //             // Invalid state, we should not be able to get here
-                    //             _ => return Err(LookupError),
-                    //         }
-                    //         cur_node = catch_or_named.as_ref();
-                    //     }
-                    //     None => {
-                    //         if !checkpoint.is_empty() {
-                    //             // return to the last checkpoints, where we diverged
-                    //             let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
-                    //             cur_node = state.0;
-                    //             route = state.1;
-                    //         } else {
-                    //             return Err(LookupError);
-                    //         }
-                    //     }
-                    // },
                     Some(i) => {
                         let child = &cur_node.children[i];
                         // check if catch all or named is present
@@ -201,6 +181,7 @@ pub mod node {
                             // we still add the special node in case we need to backtrack
                             if let Some(ref boxed_node) = cur_node.named_or_catch_all {
                                 checkpoint.push((boxed_node.as_ref(), route));
+                                dbg!(&checkpoint);
                             }
                         } else if let Some(ref boxed_node) = cur_node.named_or_catch_all {
                             // we do not need to update route ourselves, this helper extracts until the next `/` or the rest of the uri
@@ -305,11 +286,12 @@ pub mod node {
                             let leaf = Node::leaf(route, handler)?;
                             match leaf.kind {
                                 Kind::Static => self.children.push(leaf),
-                                // we reject a special nodes here
+                                // we reject special nodes here
                                 _ => return Err(InsertionError),
                             }
                         }
-                    } else { // no special node, we always accept the leaf 
+                    } else {
+                        // no special node, we always accept the leaf
                         let leaf = Node::leaf(route, handler)?;
                         match leaf.kind {
                             Kind::Root | Kind::Static => self.children.push(leaf),
@@ -696,6 +678,10 @@ pub mod node {
             // we should first find the `/users/new` then backtrack to the `/users/` Node to get to the correct node.
             // test backtracking logic
             let res = Node::look_up(&node, "/users/new/orders/42abc");
+            dbg!(res.unwrap().1);
+
+
+            let res = Node::look_up(&node, "/assets/path/to/static.css");
             dbg!(res.unwrap().1);
         }
 
