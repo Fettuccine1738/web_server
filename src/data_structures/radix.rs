@@ -10,35 +10,37 @@ use std::net::TcpStream;
 /// the only path params here is the pair (bazId, 420)  
 /// TODO: pathParams are usually tiny and does not need to be a vec,
 
-
 #[derive(Debug, Default, Copy, Clone)]
-struct Pair<'edge, 'uri> {
+pub struct Pair<'edge, 'uri> {
     label: &'edge str,
     value: &'uri str,
 }
 
-/// Optimization: Because PathParams are usually very small (< 4), we don't need a vec. 
+/// Optimization: Because PathParams are usually very small (< 4), we don't need a vec.
 /// and keep the values allocated on the stack until we need to.
-/// this is also valid for query params 
-/// 
+/// this is also valid for query params
+///
 #[derive(Debug, Clone)]
-enum Parameters<'edge, 'uri> {
+pub enum Parameters<'edge, 'uri> {
     Size2 {
         count: usize,
-        pairs: [Pair<'edge, 'uri>; 2]
+        pairs: [Pair<'edge, 'uri>; 2],
     },
     Size4 {
         count: usize,
-        pairs: [Pair<'edge, 'uri>; 4]
+        pairs: [Pair<'edge, 'uri>; 4],
     },
     SzUnbounded {
         pairs: Vec<Pair<'edge, 'uri>>,
-    }
+    },
 }
 
-impl Default for Parameters<'_, '_>  {
+impl Default for Parameters<'_, '_> {
     fn default() -> Self {
-        Parameters::Size2 { count: 0, pairs: [Default::default(); 2] }
+        Parameters::Size2 {
+            count: 0,
+            pairs: [Default::default(); 2],
+        }
     }
 }
 
@@ -49,33 +51,36 @@ impl Parameters<'_, '_> {
             Parameters::Size2 { count, pairs } => {
                 pairs[*count] = Pair { label, value };
                 *count += 1;
-            },
+            }
             Parameters::Size4 { count, pairs } => {
                 pairs[*count] = Pair { label, value };
                 *count += 1;
-            },
+            }
             Parameters::SzUnbounded { pairs } => pairs.push(Pair { label, value }),
         }
     }
 
-    fn  try_upgrade(self) -> Self {
+    fn try_upgrade(self) -> Self {
         if self.should_upgrade() {
             return self.upgrade();
-        } 
+        }
         self
     }
 
     fn upgrade(self) -> Self {
         match self {
             Parameters::Size2 { count, pairs } => {
-                let mut new_pairs:[Pair<'_, '_>; 4] = [Default::default(); 4];
+                let mut new_pairs: [Pair<'_, '_>; 4] = [Default::default(); 4];
 
                 for i in 0..count {
                     new_pairs[i] = pairs[i];
                 }
 
-                Parameters::Size4 { count, pairs: new_pairs }
-            },
+                Parameters::Size4 {
+                    count,
+                    pairs: new_pairs,
+                }
+            }
             Parameters::Size4 { count, pairs } => {
                 let mut np = vec![];
 
@@ -83,34 +88,24 @@ impl Parameters<'_, '_> {
                     np.push(pairs[i]);
                 }
 
-                Parameters::SzUnbounded { pairs: np } 
-            },
+                Parameters::SzUnbounded { pairs: np }
+            }
             Parameters::SzUnbounded { pairs } => Self::SzUnbounded { pairs },
         }
     }
 
     fn should_upgrade(&self) -> bool {
         match self {
-            Parameters::Size2 { count, pairs: _ } => {
-                *count == 2
-            },
-            Parameters::Size4 { count, pairs: _ } => {
-                *count == 4
-            },
+            Parameters::Size2 { count, pairs: _ } => *count == 2,
+            Parameters::Size4 { count, pairs: _ } => *count == 4,
             Parameters::SzUnbounded { pairs: _ } => false,
         }
     }
 }
 
-// why would Request need params here ??, it would not be available until later
-pub struct Request<'edge, 'uri> {
-    method: &'uri str,
-    path: &'uri str,
-    params: Parameters<'edge, 'uri>,
-    query: &'uri str, // we want to separate the query from the path (so we do not confuse lookup)
-}
 
-type HandlerFn = fn(&mut Cache, &mut TcpStream, &Parameters) -> std::io::Result<()>;
+
+pub type HandlerFn = fn(&mut Cache, &mut TcpStream, &Parameters) -> std::io::Result<()>;
 
 pub mod node {
     use crate::data_structures::radix::{HandlerFn, Parameters};
@@ -131,7 +126,7 @@ pub mod node {
     }
 
     #[derive(Default, Debug)]
-    struct Node {
+    pub struct Node {
         // edge gives us the necessary char sequence to get to a node
         // when searching the children, we have to check if the edge matches
         // the current uri path.
@@ -199,7 +194,7 @@ pub mod node {
 
             // wa want a stack of nodes (catch all or named nodes) that we could
             // have taken but couldn't because static nodes have a higher priority.
-            // and we store the state of route at the point we found the reject this nodes. 
+            // and we store the state of route at the point we found the reject this nodes.
             let mut checkpoint: Vec<(&Node, &'uri str)> = vec![];
 
             while !checkpoint.is_empty() || !route.is_empty() {
@@ -217,11 +212,7 @@ pub mod node {
                     // and push onto the params vector
                     None => {
                         if let Some(ref named_or_all) = cur_node.named_or_catch_all {
-                            Self::lookup_helper(
-                                named_or_all.as_ref(),
-                                &mut route,
-                                &mut params,
-                            )?;
+                            Self::lookup_helper(named_or_all.as_ref(), &mut route, &mut params)?;
                             cur_node = named_or_all.as_ref();
                         } else {
                             // 2 states could be in, we checkpointed and need to extract the params from this node
@@ -230,8 +221,8 @@ pub mod node {
                             if cur_node.kind == Kind::Named || cur_node.kind == Kind::CatchAll {
                                 // extract params, and advance route, so we can check its children
                                 Self::lookup_helper(
-                                    &cur_node, // look at yourself
-                                    &mut route, // route updated inside this helper
+                                    &cur_node,   // look at yourself
+                                    &mut route,  // route updated inside this helper
                                     &mut params, // consume params,
                                 )?;
                             } else {
@@ -756,9 +747,12 @@ pub mod node {
             node.insert("/users/:userId/settings", handler_one).unwrap();
             node.insert("/assets/*filepath", handler_one).unwrap();
 
-            // dumb insertion, to test if Params correctly upgrades to the Parameters::Huge 
-            node.insert("/users/:userId/orders/:orderId/status/:statusId/tags/:tagId/foo/:fooId", handler_one)
-                .unwrap();
+            // dumb insertion, to test if Params correctly upgrades to the Parameters::Huge
+            node.insert(
+                "/users/:userId/orders/:orderId/status/:statusId/tags/:tagId/foo/:fooId",
+                handler_one,
+            )
+            .unwrap();
 
             println!("{}", node.debug_tree());
             // we should first find the `/users/new` then backtrack to the `/users/` Node to get to the correct node.
@@ -766,12 +760,13 @@ pub mod node {
             let res = Node::look_up(&node, "/users/new/orders/42abc");
             dbg!(res.unwrap().1);
 
-
             let res = Node::look_up(&node, "/assets/path/to/static.css");
             dbg!(res.unwrap().1);
 
-
-            let res = Node::look_up(&node, "/users/ned123/orders/order456/status/delivered/tags/tag22/foo/foo44");
+            let res = Node::look_up(
+                &node,
+                "/users/ned123/orders/order456/status/delivered/tags/tag22/foo/foo44",
+            );
             dbg!(res.unwrap().1);
         }
 
@@ -781,6 +776,125 @@ pub mod node {
             assert_eq!(Node::common_prefix_len("same", "same"), 4);
             assert_eq!(Node::common_prefix_len("cat", "dog"), 0);
             assert_eq!(Node::common_prefix_len("café", "cactus"), 2);
+        }
+    }
+}
+
+pub mod routing {
+    use std::net::TcpStream;
+
+    use crate::data_structures::lru_cache::Cache;
+    use crate::data_structures::radix::Parameters;
+use crate::data_structures::radix::node::InsertionError;
+    use crate::data_structures::radix::{HandlerFn, node::Node};
+// why would Request need params here ??, it would not be available until later
+    pub struct Request<'edge, 'uri> {
+        method: &'uri str,
+        path: &'uri str,
+        params: Parameters<'edge, 'uri>,
+        query: &'uri str, // we want to separate the query from the path (so we do not confuse lookup)
+    }
+
+    #[derive(Debug)]
+    pub struct Router {
+        cache: Cache,
+        // GET for retrieval
+        get: Option<Box<Node>>,
+        // POST for creation and non-idempotent actions
+        post: Option<Box<Node>>,
+        // PATCH for partial resource updates
+        patch: Option<Box<Node>>,
+        // DELETE for removal
+        delete: Option<Box<Node>>,
+        // PUT for complete resource replacement (upsert)
+        put: Option<Box<Node>>,
+    }
+
+    // holds the Http Method and Route
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum HttpMethod {
+        Get,
+        Post,
+        Patch,
+        Delete,
+        Put,
+    }
+
+    struct FromStrConversionError;
+
+    impl TryFrom<&str> for HttpMethod  {
+        type Error = FromStrConversionError; 
+    
+        fn try_from(value: &str) -> Result<Self, Self::Error> {
+            match value {
+                "GET" | "get" => Ok(Self::Get),
+                "POST" | "post" => Ok(Self::Post), 
+                "PATCH" | "patch" => Ok(Self::Patch), 
+                "DELETE" | "delete" => Ok(Self::Delete), 
+                "PUT" | "put" => Ok(Self::Put), 
+                _ => Err(FromStrConversionError),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct HttpRouteHandler {
+        method: HttpMethod,
+        route: &'static str,
+        handler: HandlerFn,
+    }
+
+    impl Router {
+        pub fn new(cache_sz: usize) -> Self {
+            Self {
+                cache: Cache::new(cache_sz),
+                // methods are lazily evaluated, we allocate only if a method and handler is registered
+                get: None,
+                post: None,
+                patch: None,
+                delete: None,
+                put: None,
+            }
+        }
+
+        pub fn register(&mut self, routes: &[HttpRouteHandler]) -> Result<(), InsertionError> {
+            for r in routes.iter() {
+                self.add(r)?;
+            }
+            Ok(())
+        }
+
+        pub fn add(&mut self, rt: &HttpRouteHandler) -> Result<(), InsertionError> {
+            let m = match rt.method {
+                HttpMethod::Get => &mut self.get,
+                HttpMethod::Post => &mut self.post,
+                HttpMethod::Patch => &mut self.patch,
+                HttpMethod::Delete => &mut self.delete,
+                HttpMethod::Put => &mut self.put,
+            };
+
+            if let Some(ref mut node) = *m {
+                node.insert(rt.route, rt.handler)?;
+            } else {
+                let mut root = Node::new();
+                root.insert(rt.route, rt.handler)?;
+                *m = Some(Box::new(root));
+            }
+            Ok(())
+        }
+
+        fn dispatch(&mut self, path: &str, stream: &mut TcpStream) -> anyhow::Result<()> {
+            let normed = Self::normalize(path);
+            // build request 
+            // det which node to use 
+            // traverse the node for an handler, 
+            // pass request to the handler. 
+            Ok(())
+        }
+
+        // we may receive % sign encoded requests and need to normalize
+        fn normalize(path: &str) -> &str {
+            todo!()
         }
     }
 }

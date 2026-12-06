@@ -24,10 +24,11 @@ pub struct CacheEntry {
 /// A simple LRU cache implementation using a vector and a hashmap.
 /// The cache is bounded by a maximum size, and when the size is exceeded,
 /// the least recently used item is removed.
+#[derive(Debug)]
 pub struct Cache {
-    // ?NOTE: we could prevent the cache from growing by making this
-    // ?a Box<[Opt<CacheEntry>]>
-    entries: Vec<Option<CacheEntry>>,
+    // ? we could prevent the cache from growing by making this
+    // ? Box<[Opt<CacheEntry>]>
+    entries: Vec<Option<CacheEntry>>, // TODO
     // safe to expose these as Option<usize> because they are
     // indexes into the entries vector
     pub head: Option<usize>,
