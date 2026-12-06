@@ -9,25 +9,111 @@ use std::net::TcpStream;
 /// GET foo/bar/420?sort=date
 /// the only path params here is the pair (bazId, 420)  
 /// TODO: pathParams are usually tiny and does not need to be a vec,
-#[derive(Debug)]
-pub struct Params<'edge, 'uri> {
-    // 'edge is the label of the node (named or c_all)
-    pairs: Vec<(&'edge str, &'uri str)>,
+
+
+#[derive(Debug, Default, Copy, Clone)]
+struct Pair<'edge, 'uri> {
+    label: &'edge str,
+    value: &'uri str,
 }
 
+/// Optimization: Because PathParams are usually very small (< 4), we don't need a vec. 
+/// and keep the values allocated on the stack until we need to.
+/// this is also valid for query params 
+/// 
+#[derive(Debug, Clone)]
+enum Parameters<'edge, 'uri> {
+    Size2 {
+        count: usize,
+        pairs: [Pair<'edge, 'uri>; 2]
+    },
+    Size4 {
+        count: usize,
+        pairs: [Pair<'edge, 'uri>; 4]
+    },
+    SzUnbounded {
+        pairs: Vec<Pair<'edge, 'uri>>,
+    }
+}
+
+impl Default for Parameters<'_, '_>  {
+    fn default() -> Self {
+        Parameters::Size2 { count: 0, pairs: [Default::default(); 2] }
+    }
+}
+
+impl Parameters<'_, '_> {
+    fn push<'edge, 'uri>(p: &mut Parameters<'edge, 'uri>, label: &'edge str, value: &'uri str) {
+        *p = p.clone().try_upgrade();
+        match p {
+            Parameters::Size2 { count, pairs } => {
+                pairs[*count] = Pair { label, value };
+                *count += 1;
+            },
+            Parameters::Size4 { count, pairs } => {
+                pairs[*count] = Pair { label, value };
+                *count += 1;
+            },
+            Parameters::SzUnbounded { pairs } => pairs.push(Pair { label, value }),
+        }
+    }
+
+    fn  try_upgrade(self) -> Self {
+        if self.should_upgrade() {
+            return self.upgrade();
+        } 
+        self
+    }
+
+    fn upgrade(self) -> Self {
+        match self {
+            Parameters::Size2 { count, pairs } => {
+                let mut new_pairs:[Pair<'_, '_>; 4] = [Default::default(); 4];
+
+                for i in 0..count {
+                    new_pairs[i] = pairs[i];
+                }
+
+                Parameters::Size4 { count, pairs: new_pairs }
+            },
+            Parameters::Size4 { count, pairs } => {
+                let mut np = vec![];
+
+                for i in 0..count {
+                    np.push(pairs[i]);
+                }
+
+                Parameters::SzUnbounded { pairs: np } 
+            },
+            Parameters::SzUnbounded { pairs } => Self::SzUnbounded { pairs },
+        }
+    }
+
+    fn should_upgrade(&self) -> bool {
+        match self {
+            Parameters::Size2 { count, pairs: _ } => {
+                *count == 2
+            },
+            Parameters::Size4 { count, pairs: _ } => {
+                *count == 4
+            },
+            Parameters::SzUnbounded { pairs: _ } => false,
+        }
+    }
+}
 
 // why would Request need params here ??, it would not be available until later
 pub struct Request<'edge, 'uri> {
     method: &'uri str,
     path: &'uri str,
-    params: Params<'edge, 'uri>,
+    params: Parameters<'edge, 'uri>,
     query: &'uri str, // we want to separate the query from the path (so we do not confuse lookup)
 }
 
-type HandlerFn = fn(&mut Cache, &mut TcpStream, &Params) -> std::io::Result<()>;
+type HandlerFn = fn(&mut Cache, &mut TcpStream, &Parameters) -> std::io::Result<()>;
 
 pub mod node {
-    use crate::data_structures::radix::{HandlerFn, Params};
+    use crate::data_structures::radix::{HandlerFn, Parameters};
 
     #[derive(Debug)]
     pub struct LookupError;
@@ -107,12 +193,13 @@ pub mod node {
         fn look_up<'edge, 'uri>(
             root: &'edge Node,
             mut route: &'uri str,
-        ) -> Result<(HandlerFn, Params<'edge, 'uri>), LookupError> {
+        ) -> Result<(HandlerFn, Parameters<'edge, 'uri>), LookupError> {
             let mut cur_node = root;
-            let mut path_params: Vec<(&'edge str, &'uri str)> = vec![];
-            // wa want a stack of pointer to catch all or named nodes that we could
+            let mut params = Parameters::default();
+
+            // wa want a stack of nodes (catch all or named nodes) that we could
             // have taken but couldn't because static nodes have a higher priority.
-            // and we store the state of route at the point we found the split
+            // and we store the state of route at the point we found the reject this nodes. 
             let mut checkpoint: Vec<(&Node, &'uri str)> = vec![];
 
             while !checkpoint.is_empty() || !route.is_empty() {
@@ -133,7 +220,7 @@ pub mod node {
                             Self::lookup_helper(
                                 named_or_all.as_ref(),
                                 &mut route,
-                                &mut path_params,
+                                &mut params,
                             )?;
                             cur_node = named_or_all.as_ref();
                         } else {
@@ -145,7 +232,7 @@ pub mod node {
                                 Self::lookup_helper(
                                     &cur_node, // look at yourself
                                     &mut route, // route updated inside this helper
-                                    &mut path_params, // consume params,
+                                    &mut params, // consume params,
                                 )?;
                             } else {
                                 // return to checkpoint, the static and special paths have hit a wall.
@@ -162,11 +249,6 @@ pub mod node {
                     }
                     Some(i) => {
                         let child = &cur_node.children[i];
-                        // check if catch all or named is present
-                        // if let Some(ref boxed_node) = cur_node.named_or_catch_all {
-                        //     checkpoint.push((boxed_node.as_ref(), route))
-                        // }
-
                         // route.suffix(commonElements) returning the last (route.length - elementsFound)
                         let common = Self::common_prefix_len(&child.edge, route);
 
@@ -181,16 +263,16 @@ pub mod node {
                             // we still add the special node in case we need to backtrack
                             if let Some(ref boxed_node) = cur_node.named_or_catch_all {
                                 checkpoint.push((boxed_node.as_ref(), route));
-                                dbg!(&checkpoint);
+                                // dbg!(&checkpoint);
                             }
                         } else if let Some(ref boxed_node) = cur_node.named_or_catch_all {
                             // we do not need to update route ourselves, this helper extracts until the next `/` or the rest of the uri
-                            Self::lookup_helper(boxed_node.as_ref(), &mut route, &mut path_params)?;
+                            Self::lookup_helper(boxed_node.as_ref(), &mut route, &mut params)?;
                             cur_node = boxed_node;
                         } else {
                             // go back to a saved checkpoint
                             if !checkpoint.is_empty() {
-                                // return to the last checkpoints, where we diverged
+                                // return to the last checkpoint we diverged from
                                 let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
                                 cur_node = state.0;
                                 route = state.1;
@@ -204,7 +286,7 @@ pub mod node {
 
             // route must be empty, so we just need match current's node handler here
             match cur_node.handler {
-                Some(f) => Ok((f, Params { pairs: path_params })),
+                Some(f) => Ok((f, params)),
                 None => Err(LookupError),
             }
         }
@@ -215,7 +297,7 @@ pub mod node {
         fn lookup_helper<'edge, 'uri>(
             node: &'edge Node,
             route: &mut &'uri str,
-            params: &mut Vec<(&'edge str, &'uri str)>,
+            params: &mut Parameters<'edge, 'uri>,
         ) -> Result<(), LookupError> {
             let current = *route;
 
@@ -224,11 +306,11 @@ pub mod node {
                     let limit = current.find('/').unwrap_or(current.len());
                     let (value, remaining) = current.split_at(limit);
 
-                    params.push((node.edge.as_str(), value));
+                    Parameters::push(params, node.edge.as_str(), value);
                     *route = remaining;
                 }
                 Kind::CatchAll => {
-                    params.push((node.edge.as_str(), current));
+                    Parameters::push(params, node.edge.as_str(), current);
                     *route = "";
                 }
                 _ => return Err(LookupError),
@@ -490,7 +572,7 @@ pub mod node {
         fn handler_one(
             _cache: &mut crate::data_structures::lru_cache::Cache,
             _stream: &mut std::net::TcpStream,
-            _params: &super::super::Params,
+            _params: &super::super::Parameters,
         ) -> std::io::Result<()> {
             Ok(())
         }
@@ -498,7 +580,7 @@ pub mod node {
         fn handler_two(
             _cache: &mut crate::data_structures::lru_cache::Cache,
             _stream: &mut std::net::TcpStream,
-            _params: &super::super::Params,
+            _params: &super::super::Parameters,
         ) -> std::io::Result<()> {
             Ok(())
         }
@@ -674,6 +756,10 @@ pub mod node {
             node.insert("/users/:userId/settings", handler_one).unwrap();
             node.insert("/assets/*filepath", handler_one).unwrap();
 
+            // dumb insertion, to test if Params correctly upgrades to the Parameters::Huge 
+            node.insert("/users/:userId/orders/:orderId/status/:statusId/tags/:tagId/foo/:fooId", handler_one)
+                .unwrap();
+
             println!("{}", node.debug_tree());
             // we should first find the `/users/new` then backtrack to the `/users/` Node to get to the correct node.
             // test backtracking logic
@@ -682,6 +768,10 @@ pub mod node {
 
 
             let res = Node::look_up(&node, "/assets/path/to/static.css");
+            dbg!(res.unwrap().1);
+
+
+            let res = Node::look_up(&node, "/users/ned123/orders/order456/status/delivered/tags/tag22/foo/foo44");
             dbg!(res.unwrap().1);
         }
 

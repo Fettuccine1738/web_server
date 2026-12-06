@@ -75,7 +75,7 @@ impl Cache {
             content: content.to_owned(),
             prev: None,
             next: None,
-            timestamp: 0, // TODO: correctly set this
+            timestamp: get_time_stamp(), // TODO: correctly set this
         }
     }
 
