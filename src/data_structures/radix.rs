@@ -2,20 +2,34 @@
 use crate::data_structures::lru_cache::Cache;
 use std::net::TcpStream;
 
-pub struct Params<'uri> {
-    pairs: Vec<(&'static str, &'uri str)>,
+/// This refers to variable path parameters in a request and is different
+/// from query parmas.
+/// at registration: /foo/bar/:bazId
+///
+/// GET foo/bar/420?sort=date
+/// the only path params here is the pair (bazId, 420)  
+/// TODO: pathParams are usually tiny and does not need to be a vec,
+#[derive(Debug)]
+pub struct Params<'edge, 'uri> {
+    // 'edge is the label of the node (named or c_all)
+    pairs: Vec<(&'edge str, &'uri str)>,
 }
 
-pub struct Request<'uri> {
+// why would Request need params here ??, it would not be available until later
+pub struct Request<'edge, 'uri> {
     method: &'uri str,
     path: &'uri str,
-    params: Params<'uri>,
+    params: Params<'edge, 'uri>,
+    query: &'uri str, // we want to separate the query from the path (so we do not confuse lookup)
 }
 
 type HandlerFn = fn(&mut Cache, &mut TcpStream, &Params) -> std::io::Result<()>;
 
 pub mod node {
-    use crate::data_structures::radix::HandlerFn;
+    use crate::data_structures::radix::{HandlerFn, Params};
+
+    #[derive(Debug)]
+    pub struct LookupError;
 
     #[derive(Debug)]
     pub struct InsertionError;
@@ -29,7 +43,7 @@ pub mod node {
         Static,
     }
 
-    #[derive(Default)]
+    #[derive(Default, Debug)]
     struct Node {
         // edge gives us the necessary char sequence to get to a node
         // when searching the children, we have to check if the edge matches
@@ -57,14 +71,19 @@ pub mod node {
             }
         }
 
+        // ! Not useful
         pub fn is_leaf(&self) -> bool {
-            self.children.is_empty()
+            self.children.is_empty() && self.named_or_catch_all.is_none()
         }
 
         fn is_named(segment: &str) -> bool {
             segment.starts_with("/:") || segment.chars().next() == Some(':')
         }
 
+        // * we optimized the Node ds; Because at each level only one catch-all or
+        // * named Node is allowed, we can separately store this child, allowing lookup to be
+        // * feasible, by storing a ptr to this Node on lookup where are there are multiple valid
+        // * paths.
         fn attach(mut parent: Node, child: Option<Node>) -> Node {
             if let Some(c) = child {
                 match c.kind {
@@ -81,6 +100,164 @@ pub mod node {
                 Some(b'*') => Kind::CatchAll,
                 _ => Kind::Static,
             }
+        }
+
+        fn look_up<'edge, 'uri>(
+            root: &'edge Node,
+            mut route: &'uri str,
+        ) -> Result<(HandlerFn, Params<'edge, 'uri>), LookupError> {
+            let mut cur_node = root;
+            let mut path_params: Vec<(&'edge str, &'uri str)> = vec![];
+            // wa want a stack of pointer to catch all or named nodes that we could
+            // have taken but couldn't because static nodes have a higher priority.
+            // and we store the state of route at the point we found the split
+            let mut checkpoint: Vec<(&Node, &'uri str)> = vec![];
+
+            while !checkpoint.is_empty() || !route.is_empty() {
+                if route.is_empty() && cur_node.handler.is_some() {
+                    break;
+                }
+
+                let first = route.chars().next();
+                match cur_node
+                    .children
+                    .iter()
+                    .position(|c| c.edge.chars().next() == first)
+                {
+                    // if not in the static children, check the catch_all or named node
+                    // and push onto the params vector
+                    None => if let Some(ref named_or_all) = cur_node.named_or_catch_all {
+                        Self::lookup_helper(named_or_all.as_ref(), &mut route, &mut path_params)?;
+                        cur_node = named_or_all.as_ref();
+                    } else {
+                        if !checkpoint.is_empty() {
+                                // return to the last checkpoints, where we diverged
+                                let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
+                                cur_node = state.0;
+                                route = state.1;
+                            } else {
+                                return Err(LookupError);
+                            }
+                    }
+                    // None => match cur_node.named_or_catch_all {
+                    //     Some(ref catch_or_named) => {
+                    //         match (*catch_or_named).kind {
+                    //             Kind::Named => {
+                    //                 // if it is a named node, strip to next `/` or consume all
+                    //                 let limit = route.find('/').unwrap_or(route.len());
+                    //                 let value = &route[..limit];
+                    //                 route = &route[limit..];
+                    //                 // TODO: Params.push (name and value)
+                    //                 path_params.push((&catch_or_named.edge, value));
+                    //             }
+                    //             Kind::CatchAll => {
+                    //                 // ? take everything, this is safe because we reject any segments
+                    //                 // ? after the `*` in the insertion
+                    //                 let value = route; // take all and leave with lenght 0 
+                    //                 path_params.push((&catch_or_named.edge, value));
+                    //                 route = "";
+                    //             }
+                    //             // Invalid state, we should not be able to get here
+                    //             _ => return Err(LookupError),
+                    //         }
+                    //         cur_node = catch_or_named.as_ref();
+                    //     }
+                    //     None => {
+                    //         if !checkpoint.is_empty() {
+                    //             // return to the last checkpoints, where we diverged
+                    //             let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
+                    //             cur_node = state.0;
+                    //             route = state.1;
+                    //         } else {
+                    //             return Err(LookupError);
+                    //         }
+                    //     }
+                    // },
+                    Some(i) => {
+                        let child = &cur_node.children[i];
+                        // check if catch all or named is present
+                        // if let Some(ref boxed_node) = cur_node.named_or_catch_all {
+                        //     checkpoint.push((boxed_node.as_ref(), route))
+                        // }
+
+                        // route.suffix(commonElements) returning the last (route.length - elementsFound)
+                        let common = Self::common_prefix_len(&child.edge, route);
+
+                        // ! for static nodes, we should check that common_len == edge.len() but even this is not enough
+                        // ! to know if we are on the right path e.g `/users/new` and `/users/:uname (ned)`, we take the
+                        // ! new because static has priority but using the length heuristic is not enoug, check (exact match)
+                        // ! if not look in the special nodes or go back to check point.
+                        if common == child.edge.len() {
+                            // exact match, this way we are
+                            cur_node = child;
+                            route = &route[common..];
+                            // we still add the special node in case we need to backtrack
+                            if let Some(ref boxed_node) = cur_node.named_or_catch_all {
+                                checkpoint.push((boxed_node.as_ref(), route));
+                            }
+                        } else if let Some(ref boxed_node) = cur_node.named_or_catch_all {
+                            // we do not need to update route ourselves, this helper extracts until the next `/` or the rest of the uri
+                            Self::lookup_helper(boxed_node.as_ref(), &mut route, &mut path_params)?;
+                            cur_node = boxed_node;
+                        } else {
+                            // go back to a saved checkpoint 
+                            if !checkpoint.is_empty() {
+                                // return to the last checkpoints, where we diverged
+                                let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
+                                cur_node = state.0;
+                                route = state.1;
+                            } else {
+                                return Err(LookupError);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // route must be empty, so we just need match current's node handler here
+            match cur_node.handler {
+                Some(f) => Ok((f, Params { pairs: path_params })),
+                None => Err(LookupError),
+            }
+        }
+
+        // ? do we need the result type, every route either returns the registered handler
+        // ? or returns the 404 Error Handler.
+        // splits the route and captures params 
+        fn lookup_helper<'edge, 'uri>(
+            node: &'edge Node,
+            route: &mut &'uri str,
+            params: &mut Vec<(&'edge str, &'uri str)>,
+        ) -> Result<(), LookupError> {
+            let current = *route;
+
+            match node.kind {
+                Kind::Named => {
+                    let limit = current.find('/').unwrap_or(current.len());
+                    let (value, remaining) = current.split_at(limit);
+
+                    params.push((node.edge.as_str(), value));
+                    *route = remaining;
+                }
+                Kind::CatchAll => {
+                    params.push((node.edge.as_str(), current));
+                    *route = "";
+                }
+                _ => return Err(LookupError),
+            }
+
+            Ok(())
+        }
+
+        pub fn insert(
+            &mut self,
+            route: &'static str,
+            handler: HandlerFn,
+        ) -> Result<(), InsertionError> {
+            if route.is_empty() {
+                return Err(InsertionError);
+            }
+            self.insert_below(route, handler)
         }
 
         /// `route` is the part of the path that remains *after* this node's edge.
@@ -104,14 +281,28 @@ pub mod node {
                 .position(|c| c.edge.chars().next() == first)
             {
                 // ? CASE V: No child shares a first char: new leaf.
-                None => self.children.push(Node::leaf(route, handler)?),
-
+                None => {
+                    if let Some(ref mut named_or_all) = self.named_or_catch_all {
+                        // the path to take is now through the special nodes
+                        let label = &named_or_all.edge;
+                        if route.starts_with(label) {
+                            named_or_all.insert_below(&route[label.len()..], handler)?;
+                        }
+                    } else {
+                        let leaf  = Node::leaf(route, handler)?; 
+                        match leaf.kind {
+                            Kind::Root | Kind::Static => self.children.push(leaf),
+                            // TODO: Verify 
+                            Kind::Named | Kind::CatchAll => self.named_or_catch_all = Some(Box::new(leaf)),
+                        }
+                    }
+                }
                 Some(i) => {
                     let child = &mut self.children[i];
                     let common = Self::common_prefix_len(&child.edge, route);
 
                     // Route diverges inside the child's edge: split it first.
-                    // III: childs has an handler: team,(test) -> split it into team and handler
+                    // III: child has an handler: team, insert(test) -> split it into [te[am]] and handler
                     // Diverge in the middle.
                     if common < child.edge.len() {
                         child.split(common);
@@ -141,6 +332,8 @@ pub mod node {
             self.children.push(lower);
         }
 
+        // splits a route into segments, this way we can correctly identify the node type
+        // e.g foo/bar/:baz => insertion would be foo (static), `/` (static), ... `:baz` (named)
         fn tokenize(route: &str) -> Vec<&str> {
             let mut out = Vec::new();
             let mut rest = route;
@@ -155,107 +348,6 @@ pub mod node {
             }
             out
         }
-
-        // fn leaf(edge: &str, handler: HandlerFn) -> Node {
-        //     // we want to separate  segements to allow chaining nodes with their respective kinds
-        //     // ? Example: In a fresh trie, `users/:userId/orders` would be registered as a Static Node
-        //     // ? when we really want a `users(static)`, `/(static)`, `:userId` (named), `orders` (static)
-        //     let mut child: Option<Node> = None;
-        //     let mut label = edge;
-        //     let mut handle: Option<HandlerFn> = Some(handler);
-
-        //     loop {
-        //         if label.is_empty() {
-        //             break;
-        //         }
-
-        //         // extract the `/` segment into a static node
-        //         if label.ends_with("/") {
-        //             label = label.trim_suffix("/");
-        //             let mut static_node = Node {
-        //                 edge: "/".to_string(),
-        //                 priority: 1,
-        //                 kind: Kind::Static,
-        //                 children: vec![],
-        //                 named_or_catch_all: None,
-        //                 handler: handle.take(),
-        //             };
-
-        //             match child.take() {
-        //                 Some(node) => {
-        //                     if node.kind == Kind::CatchAll || node.kind == Kind::Named {
-        //                         static_node.named_or_catch_all = Some(Box::new(node));
-        //                     } else {
-        //                         static_node.children.push(node);
-        //                     }
-        //                 }
-        //                 None => (),
-        //             }
-        //             child = Some(static_node);
-        //             continue;
-        //         }
-        //         // iterate from the end, because each segment is the parent of the following segments
-        //         match label.find("*") {
-        //             // catch all index, is matched first
-        //             Some(call_idx) => {
-        //                 let (prefix, suffix) = label.split_at(call_idx);
-        //                 label = prefix;
-        //                 let catch_all_node = Node {
-        //                     edge: suffix.to_string(),
-        //                     // * Priority is the number of handlers reachable through this node, we know
-        //                     // * this is 1, because the single handler in the function is what we are working with
-        //                     priority: 1,
-        //                     kind: Kind::CatchAll,
-        //                     children: vec![],
-        //                     named_or_catch_all: None,
-        //                     handler: handle.take(),
-        //                 };
-
-        //                 child = Some(Self::attach(catch_all_node, child));
-        //             }
-        //             None => {
-        //                 // find the right most / and split it into
-        //                 let slash_idx = label.rfind("/");
-        //                 match slash_idx {
-        //                     Some(i) => {
-        //                         // * we split at i + 1, because we do not want the edge to this node to take the `/`
-        //                         // * `/` is dealt with as a static Node.
-        //                         let (prefix, suffix) = label.split_at(i + 1);
-        //                         label = prefix;
-        //                         let new_child = Node {
-        //                             edge: suffix.to_string(),
-        //                             priority: 1,
-        //                             kind: Self::create_node_kind(suffix),
-        //                             children: vec![],
-        //                             named_or_catch_all: None,
-        //                             handler: handle.take(),
-        //                         };
-
-        //                         child = Some(Self::attach(new_child, child));
-        //                     }
-        //                     // we have extracted every possible segment
-        //                     None => {
-        //                         if !label.is_empty() {
-        //                             let new_child = Node {
-        //                                 edge: label.to_string(),
-        //                                 priority: 1,
-        //                                 kind: Self::create_node_kind(label),
-        //                                 children: vec![],
-        //                                 named_or_catch_all: None,
-        //                                 handler: handle.take(),
-        //                             };
-
-        //                             child = Some(Self::attach(new_child, child));
-        //                         }
-        //                     }
-        //                 }
-        //             }
-        //         }
-        //     }
-
-        //     // child must exist, so we are correct to unwrap / panic if child is not found
-        //     child.unwrap()
-        // }
 
         fn leaf(route: &str, handler: HandlerFn) -> Result<Node, InsertionError> {
             let toks = Self::tokenize(route);
@@ -283,17 +375,6 @@ pub mod node {
                 child = Some(Self::attach(node, child));
             }
             child.ok_or(InsertionError)
-        }
-
-        pub fn insert(
-            &mut self,
-            route: &'static str,
-            handler: HandlerFn,
-        ) -> Result<(), InsertionError> {
-            if route.is_empty() {
-                return Err(InsertionError);
-            }
-            self.insert_below(route, handler)
         }
 
         pub fn common_prefix_len(s1: &str, s2: &str) -> usize {
@@ -584,12 +665,15 @@ pub mod node {
             node.insert("/users/:userId/orders", handler_one).unwrap();
             node.insert("/foo/bar", handler_two).unwrap();
             node.insert("/users/new", handler_two).unwrap();
-            node.insert("/users/:userId/orders/:orderId", handler_one)
-                .unwrap();
+
+            println!("{}", node.debug_tree());
             node.insert("/users/:userId/settings", handler_one).unwrap();
             node.insert("/assets/*filepath", handler_one).unwrap();
 
-            println!("{}", node.debug_tree());
+            // println!("{}", node.debug_tree());
+            // we should first find the `/users/new` then backtrack to the `/users/` Node to get to the correct node.
+            let res = Node::look_up(&node, "/users/favour/orders/42abc");
+            dbg!(res.unwrap().1);
         }
 
         #[test]
