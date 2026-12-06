@@ -84,6 +84,7 @@ pub mod node {
         // * named Node is allowed, we can separately store this child, allowing lookup to be
         // * feasible, by storing a ptr to this Node on lookup where are there are multiple valid
         // * paths.
+        // attaches parent and child Node if child some, else it returns the parent node unchanged
         fn attach(mut parent: Node, child: Option<Node>) -> Node {
             if let Some(c) = child {
                 match c.kind {
@@ -126,11 +127,16 @@ pub mod node {
                 {
                     // if not in the static children, check the catch_all or named node
                     // and push onto the params vector
-                    None => if let Some(ref named_or_all) = cur_node.named_or_catch_all {
-                        Self::lookup_helper(named_or_all.as_ref(), &mut route, &mut path_params)?;
-                        cur_node = named_or_all.as_ref();
-                    } else {
-                        if !checkpoint.is_empty() {
+                    None => {
+                        if let Some(ref named_or_all) = cur_node.named_or_catch_all {
+                            Self::lookup_helper(
+                                named_or_all.as_ref(),
+                                &mut route,
+                                &mut path_params,
+                            )?;
+                            cur_node = named_or_all.as_ref();
+                        } else {
+                            if !checkpoint.is_empty() {
                                 // return to the last checkpoints, where we diverged
                                 let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
                                 cur_node = state.0;
@@ -138,6 +144,7 @@ pub mod node {
                             } else {
                                 return Err(LookupError);
                             }
+                        }
                     }
                     // None => match cur_node.named_or_catch_all {
                     //     Some(ref catch_or_named) => {
@@ -153,7 +160,7 @@ pub mod node {
                     //             Kind::CatchAll => {
                     //                 // ? take everything, this is safe because we reject any segments
                     //                 // ? after the `*` in the insertion
-                    //                 let value = route; // take all and leave with lenght 0 
+                    //                 let value = route; // take all and leave with lenght 0
                     //                 path_params.push((&catch_or_named.edge, value));
                     //                 route = "";
                     //             }
@@ -200,7 +207,7 @@ pub mod node {
                             Self::lookup_helper(boxed_node.as_ref(), &mut route, &mut path_params)?;
                             cur_node = boxed_node;
                         } else {
-                            // go back to a saved checkpoint 
+                            // go back to a saved checkpoint
                             if !checkpoint.is_empty() {
                                 // return to the last checkpoints, where we diverged
                                 let state: (&Node, &'uri str) = checkpoint.pop().unwrap();
@@ -223,7 +230,7 @@ pub mod node {
 
         // ? do we need the result type, every route either returns the registered handler
         // ? or returns the 404 Error Handler.
-        // splits the route and captures params 
+        // splits the route and captures params
         fn lookup_helper<'edge, 'uri>(
             node: &'edge Node,
             route: &mut &'uri str,
@@ -282,18 +289,33 @@ pub mod node {
             {
                 // ? CASE V: No child shares a first char: new leaf.
                 None => {
+                    // ? if no children are found, check if there is a special node
+                    // ? to use this node we must exactly match the label of this node; because we allow 1 special node per level
+                    // ? if exact match, insert below the special node, else create the leaf node for the new insertion
+                    // ? we reject this leaf node if it is a special node (we already have one present).
+                    // ? if there wasn't a special node from the beginning, we accept it.
                     if let Some(ref mut named_or_all) = self.named_or_catch_all {
                         // the path to take is now through the special nodes
                         let label = &named_or_all.edge;
+                        // to go through this special node, the segment must be an exact match.
                         if route.starts_with(label) {
                             named_or_all.insert_below(&route[label.len()..], handler)?;
+                        } else {
+                            // add to children
+                            let leaf = Node::leaf(route, handler)?;
+                            match leaf.kind {
+                                Kind::Static => self.children.push(leaf),
+                                // we reject a special nodes here
+                                _ => return Err(InsertionError),
+                            }
                         }
-                    } else {
-                        let leaf  = Node::leaf(route, handler)?; 
+                    } else { // no special node, we always accept the leaf 
+                        let leaf = Node::leaf(route, handler)?;
                         match leaf.kind {
                             Kind::Root | Kind::Static => self.children.push(leaf),
-                            // TODO: Verify 
-                            Kind::Named | Kind::CatchAll => self.named_or_catch_all = Some(Box::new(leaf)),
+                            Kind::Named | Kind::CatchAll => {
+                                self.named_or_catch_all = Some(Box::new(leaf))
+                            }
                         }
                     }
                 }
@@ -664,15 +686,16 @@ pub mod node {
             node.insert("/foo/:userId/orders", handler_two).unwrap();
             node.insert("/users/:userId/orders", handler_one).unwrap();
             node.insert("/foo/bar", handler_two).unwrap();
+            // println!("{}", node.debug_tree());
             node.insert("/users/new", handler_two).unwrap();
 
-            println!("{}", node.debug_tree());
             node.insert("/users/:userId/settings", handler_one).unwrap();
             node.insert("/assets/*filepath", handler_one).unwrap();
 
-            // println!("{}", node.debug_tree());
+            println!("{}", node.debug_tree());
             // we should first find the `/users/new` then backtrack to the `/users/` Node to get to the correct node.
-            let res = Node::look_up(&node, "/users/favour/orders/42abc");
+            // test backtracking logic
+            let res = Node::look_up(&node, "/users/new/orders/42abc");
             dbg!(res.unwrap().1);
         }
 
